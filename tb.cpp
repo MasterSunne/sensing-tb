@@ -149,7 +149,21 @@ const char* pm2008ReadCodeText(Pm2008ReadCode code) {
     }
 }
 
-Pm2008ReadCode pm2008Read(Pm2008Reading& reading, uint16_t& bytesRead) {
+void printPm2008Hex(const uint8_t* bytes, size_t length) {
+    for (size_t i = 0; i < length; i++) {
+        if (i > 0) {
+            Serial.print(' ');
+        }
+        if (bytes[i] < 0x10) {
+            Serial.print('0');
+        }
+        Serial.print(bytes[i], HEX);
+    }
+}
+
+Pm2008ReadCode pm2008Read(Pm2008Reading& reading, uint16_t& bytesRead,
+                          uint8_t* rxDump, size_t rxDumpCapacity,
+                          size_t& rxDumpLength) {
     uint8_t frame[56];
     size_t frameIdx = 0;
     bool sawStartByte = false;
@@ -158,7 +172,8 @@ Pm2008ReadCode pm2008Read(Pm2008Reading& reading, uint16_t& bytesRead) {
 
     const uint32_t start = millis();
     bytesRead = 0;
-    while (millis() - start < 120) {
+    rxDumpLength = 0;
+    while (millis() - start < 180) {
         if (!PM25_SERIAL_PORT.available()) {
             delay(1);
             continue;
@@ -166,6 +181,9 @@ Pm2008ReadCode pm2008Read(Pm2008Reading& reading, uint16_t& bytesRead) {
 
         const uint8_t byte = PM25_SERIAL_PORT.read();
         bytesRead++;
+        if (rxDumpLength < rxDumpCapacity) {
+            rxDump[rxDumpLength++] = byte;
+        }
 
         if (frameIdx == 0) {
             if (byte == 0x16) {
@@ -443,11 +461,35 @@ void initPeripherals() {
     };
     PM25_SERIAL_PORT.write(openMeasurementCommand, sizeof(openMeasurementCommand));
     PM25_SERIAL_PORT.flush();
-    delay(50);
 
-    // Drain the 6-byte ACK response (16 02 0C 02 DA) so it doesn't pollute the first read
-    while (PM25_SERIAL_PORT.available() > 0) {
-        PM25_SERIAL_PORT.read();
+    const uint8_t expectedAck[] = {0x16, 0x02, 0x0C, 0x02, 0xDA};
+    uint8_t ackBytes[8];
+    size_t ackBytesRead = 0;
+    size_t ackMatched = 0;
+    const uint32_t ackStart = millis();
+    while (millis() - ackStart < 100 && ackMatched < sizeof(expectedAck)) {
+        if (PM25_SERIAL_PORT.available() == 0) {
+            delay(1);
+            continue;
+        }
+
+        const uint8_t byte = PM25_SERIAL_PORT.read();
+        if (ackBytesRead < sizeof(ackBytes)) {
+            ackBytes[ackBytesRead++] = byte;
+        }
+        if (byte == expectedAck[ackMatched]) {
+            ackMatched++;
+        } else {
+            ackMatched = byte == expectedAck[0] ? 1 : 0;
+        }
+    }
+
+    if (ackMatched == sizeof(expectedAck)) {
+        Serial.println("{\"status\":\"info\",\"msg\":\"PM2008 startup ACK received\"}");
+    } else {
+        Serial.print("{\"status\":\"warn\",\"msg\":\"PM2008 startup ACK missing\",\"rx_hex\":\"");
+        printPm2008Hex(ackBytes, ackBytesRead);
+        Serial.println("\"}");
     }
 #endif
 
@@ -582,6 +624,7 @@ void loop() {
             static uint8_t pmTickDivider = 0;
             static Pm2008Reading cachedPmData = {0, 0, 0, 0};
             static bool cachedPmValid = false;
+            static Pm2008ReadCode lastWarnCode = PM2008_READ_OK;
 
             const bool warmupComplete =
                 (uint32_t)(millis() - pm2008StartupMs) >= PM2008_WARMUP_MS;
@@ -595,24 +638,27 @@ void loop() {
 
                 Pm2008Reading pmData = {0, 0, 0, 0};
                 uint16_t pmBytesRead = 0;
-                
-                const Pm2008ReadCode pmReadCode = pm2008Read(pmData, pmBytesRead);
+                uint8_t rxDump[176];
+                size_t rxDumpLength = 0;
+                const Pm2008ReadCode pmReadCode =
+                    pm2008Read(pmData, pmBytesRead, rxDump, sizeof(rxDump),
+                               rxDumpLength);
                 cachedPmValid = (pmReadCode == PM2008_READ_OK);
                 if (cachedPmValid) {
                     cachedPmData = pmData;
                 }
-                static bool pmReadWarningActive = false;
-                if (!cachedPmValid && !pmReadWarningActive) {
-                    char warning[96];
-                    snprintf(warning, sizeof(warning),
-                            "{\"status\":\"warn\",\"msg\":\"PM2008 %s (%u bytes)\"}",
-                            pm2008ReadCodeText(pmReadCode),
-                            (unsigned int)pmBytesRead);
-                    Serial.println(warning);
-                    pmReadWarningActive = true;
-                } else if (cachedPmValid && pmReadWarningActive) {
+                if (!cachedPmValid && pmReadCode != lastWarnCode) {
+                    Serial.print("{\"status\":\"warn\",\"msg\":\"PM2008 ");
+                    Serial.print(pm2008ReadCodeText(pmReadCode));
+                    Serial.print(" (");
+                    Serial.print((unsigned int)pmBytesRead);
+                    Serial.print(" bytes)\",\"rx_hex\":\"");
+                    printPm2008Hex(rxDump, rxDumpLength);
+                    Serial.println("\"}");
+                    lastWarnCode = pmReadCode;
+                } else if (cachedPmValid && lastWarnCode != PM2008_READ_OK) {
                     Serial.println("{\"status\":\"warn\",\"msg\":\"PM2008 UART readings recovered\"}");
-                    pmReadWarningActive = false;
+                    lastWarnCode = PM2008_READ_OK;
                 }
             }
             if (warmupComplete) {
